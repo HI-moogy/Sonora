@@ -70,7 +70,7 @@ pub(crate) fn endpoint_id(device: &IMMDevice) -> windows::core::Result<String> {
     }
 }
 
-fn friendly_name(device: &IMMDevice) -> Option<String> {
+pub(crate) fn friendly_name(device: &IMMDevice) -> Option<String> {
     unsafe {
         let store: IPropertyStore = device.OpenPropertyStore(STGM_READ).ok()?;
         let value = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME as *const _).ok()?;
@@ -78,7 +78,7 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
-fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+pub(crate) fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 

@@ -5,6 +5,10 @@
 //! instead pointed at its channel's device and, once Windows shows it
 //! playing there, plays direct: its sessions get the channel's volume and
 //! the capture only feeds meters and clips (see [`crate::mixer::RoutePlan`]).
+//! With Sonora's driver, an app the mixer processes is instead pointed at
+//! its channel's own device, at its own volume, and once it plays there
+//! the capture only feeds its meter: the mixer hears it in the device's
+//! recording.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -209,6 +213,9 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
     let mut all_routed = false;
     // Playing on the silent output, at full volume (see `RoutePlan::park`).
     let mut parked = false;
+    // Playing on its channel's own Sonora device, at its own volume (see
+    // `RoutePlan::channel_device`): the device's recording carries it.
+    let mut on_channel = false;
     let mut boost_blocked_until = Instant::now();
     let mut boosted = Vec::new();
     // The device Sonora last pointed the app's processes at (`Some(None)`:
@@ -262,21 +269,25 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
                 break;
             }
             let plan = source.plan.lock().unwrap().clone();
-            // Point the app at its channel's device, or at the silent
-            // output, or give it back its own.
-            let wanted = if plan.direct { plan.device.clone() } else { plan.park.clone() };
+            // Where it's moved instead of being turned down: its channel's
+            // own Sonora device, or the silent output.
+            let moved_to = if plan.direct { None } else { plan.channel_device.as_deref().or(plan.park.as_deref()) };
+            // Point the app at its channel's device, or there, or give it
+            // back its own.
+            let wanted = if plan.direct { plan.device.clone() } else { moved_to.map(str::to_string) };
             if pointed.as_ref() != Some(&wanted) {
                 session_volume::point(&routed, wanted.as_deref());
                 pointed = Some(wanted);
             }
             // Uncaptured, it's under the channel's volume wherever it plays:
-            // it moves when it opens its audio again. Parked on the silent
-            // output, it plays as it is, where it is, at the channel's
-            // volume, until it plays there: turned down meanwhile, its
-            // capture would need a boost that a stream newly at full volume
-            // would get too.
-            let now_direct = match plan.park.as_deref() {
-                Some(silent) if capture.is_some() => !sessions.iter().any(|s| s.device == silent && s.is_playing()),
+            // it moves when it opens its audio again. Moved, it plays as it
+            // is, where it is, at the channel's volume, until it plays
+            // there: turned down meanwhile, its capture would need a boost
+            // that a stream newly at full volume there would get too.
+            let now_direct = match moved_to {
+                Some(target) if capture.is_some() || plan.channel_device.is_some() => {
+                    !sessions.iter().any(|s| s.device == target && s.is_playing())
+                }
                 _ => plan.direct && (capture.is_none() || plays_on(&sessions, plan.device.as_deref(), direct)),
             };
             if now_direct != direct {
@@ -285,22 +296,32 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
                 // What's queued was captured the other way.
                 source.samples.lock().unwrap().clear();
                 source.direct.store(direct, Ordering::Relaxed);
-                if !direct && capture.is_none() {
+                if !direct && capture.is_none() && plan.channel_device.is_none() {
                     // Nothing could play it turned down: give it back its own.
                     session_volume::unroute(&routed);
                 }
+            }
+            let now_on_channel = !direct && plan.channel_device.is_some();
+            if now_on_channel != on_channel {
+                on_channel = now_on_channel;
+                // What's queued was played, not just metered (or the reverse).
+                source.samples.lock().unwrap().clear();
+                source.on_channel_device.store(on_channel, Ordering::Relaxed);
             }
             parked = plan.park.is_some() && !direct;
             if direct {
                 session_volume::set_volume(&sessions, plan.volume);
                 all_routed = false;
+            } else if let Some(own_device) = plan.channel_device.as_deref() {
+                session_volume::park(&sessions, own_device, plan.app_volume);
+                all_routed = false;
             } else if capture.is_some() {
                 all_routed = match plan.park.as_deref() {
-                    Some(silent) => session_volume::park(&sessions, silent),
+                    Some(silent) => session_volume::park(&sessions, silent, 1.0),
                     None => session_volume::enforce(&sessions),
                 };
             }
-            if plan.direct || (plan.park.is_some() && direct) {
+            if plan.direct || (moved_to.is_some() && direct) {
                 // Pointed somewhere: look for it playing there sooner.
                 next_scan = next_scan.min(last_scan + MOVE_RESCAN_INTERVAL);
             }
@@ -310,7 +331,7 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
         let Some(capture) = capture.as_ref() else {
             // Nothing captured: Windows' own meter shows it playing.
             std::thread::sleep(UNCAPTURED_METER_INTERVAL);
-            if direct {
+            if direct || on_channel {
                 source.report_level(sessions.iter().map(OwnedSession::peak).fold(0.0, f32::max));
             }
             continue;
@@ -349,9 +370,10 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
                         num_frames as usize * CHANNELS,
                     )
                 };
-                // A direct app's audio is at its own volume, and a parked
-                // one's at full volume: nothing to boost.
-                let gain = if direct || parked {
+                // A direct app's audio is at its own volume, a parked one's
+                // at full volume, and one on its channel's device is only
+                // metered: nothing to boost.
+                let gain = if direct || parked || on_channel {
                     1.0
                 } else {
                     let raw_peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));

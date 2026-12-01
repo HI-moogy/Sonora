@@ -160,19 +160,22 @@ pub fn enforce(sessions: &[OwnedSession]) -> bool {
     all_routed
 }
 
-/// For an app parked on `device` (an output nobody listens to, see
-/// [`crate::Mixer::set_silent_output`]) and playing there: its sessions
-/// there get full volume, so other apps recording it hear it; the rest, on
-/// outputs you hear, are turned down. Returns whether every session reads
-/// back as it should.
-pub fn park(sessions: &[OwnedSession], device: &str) -> bool {
+/// For an app moved to `device` and playing there: its sessions there get
+/// `volume`, the rest (on outputs you hear) are turned down. Moved to an
+/// output nobody listens to (see [`crate::Mixer::set_silent_output`]), it
+/// plays there at full volume, so other apps recording it hear it; moved to
+/// its channel's own Sonora device, at its own volume, which the channel's
+/// recording then carries. Returns whether every session reads back as it
+/// should.
+pub fn park(sessions: &[OwnedSession], device: &str, volume: f32) -> bool {
     let mut settled = !sessions.is_empty();
     for session in sessions {
-        let wanted = if session.device == device { 1.0 } else { ROUTED_VOLUME };
-        if session.volume().is_none_or(|volume| (volume - wanted).abs() > wanted * 0.01) {
+        let wanted = if session.device == device { volume } else { ROUTED_VOLUME };
+        let close = |current: f32| (current - wanted).abs() <= (wanted * 0.01).max(1e-6);
+        if !session.volume().is_some_and(close) {
             session.set_volume(wanted);
         }
-        settled &= session.volume().is_some_and(|volume| (volume - wanted).abs() <= wanted * 0.01);
+        settled &= session.volume().is_some_and(close);
     }
     settled
 }

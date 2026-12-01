@@ -78,6 +78,80 @@ pub(crate) struct RoutePlan {
     /// listens to (see [`Mixer::set_silent_output`]), it plays there at
     /// full volume instead (Windows).
     pub(crate) park: Option<String>,
+    /// Not direct, and the channel has its own Sonora device (Windows, with
+    /// Sonora's driver; see [`crate::virtual_devices`]): the app plays there
+    /// at `app_volume` instead of being turned down, and the mixer hears it
+    /// in the device's recording. Not for an app above 100%, which only the
+    /// mixer can boost.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) channel_device: Option<String>,
+    /// The app's own fader (0 when muted), at most 100%: its volume on its
+    /// channel's device.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) app_volume: f32,
+}
+
+/// What the render loop does with a member of a bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Plays it: its gain, then the bus's EQ, volume and device.
+    Played,
+    /// It plays on the device itself, at its own volume: only metered and
+    /// recorded (see [`SourceInner::direct`]).
+    Direct,
+    /// It plays on its channel's own device, whose recording carries it:
+    /// only metered (see [`SourceInner::on_channel_device`]).
+    Metered,
+}
+
+impl Role {
+    fn of(source: &SourceInner) -> Self {
+        if source.direct.load(Ordering::Relaxed) {
+            Role::Direct
+        } else if source.on_channel_device.load(Ordering::Relaxed) {
+            Role::Metered
+        } else {
+            Role::Played
+        }
+    }
+}
+
+/// Sonora's own devices as the mixer uses them (Windows, with Sonora's
+/// driver; see [`crate::virtual_devices`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct OwnDevices {
+    /// The device each channel records, by bus: what apps play on it is
+    /// heard through that channel.
+    by_bus: HashMap<String, String>,
+    /// Where "System default" plays: Windows' default output (`None`), or,
+    /// when that's one of the recorded devices (it would play a channel back
+    /// into a channel), a real output instead: `Some("")` if there's none.
+    default_output: Option<String>,
+}
+
+impl OwnDevices {
+    fn records(&self, device_id: &str) -> bool {
+        self.by_bus.values().any(|id| id == device_id)
+    }
+}
+
+/// The recording of one channel's own device.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ChannelRecording {
+    device_id: String,
+    source: Arc<SourceInner>,
+}
+
+/// The outputs apps are moved to instead of being turned down, shared by
+/// the mixer, its render loop and (Windows) the thread keeping Sonora's own
+/// devices up to date.
+#[derive(Clone, Default)]
+struct MovedOutputs {
+    /// See [`Mixer::set_silent_output`].
+    silent: Arc<Mutex<Option<String>>>,
+    /// Each channel's own device being recorded, by bus.
+    recordings: Arc<Mutex<HashMap<String, ChannelRecording>>>,
+    own: Arc<Mutex<Arc<OwnDevices>>>,
 }
 
 pub(crate) struct SourceInner {
@@ -103,6 +177,10 @@ pub(crate) struct SourceInner {
     /// channel's device: its captured audio (at the app's own volume) is
     /// then only metered and recorded, not played again.
     pub(crate) direct: AtomicBool,
+    /// Set by the capture thread once the app plays on its channel's own
+    /// device (see [`RoutePlan::channel_device`]), at its own volume: its
+    /// captured audio is then only metered, the device's recording carries it.
+    pub(crate) on_channel_device: AtomicBool,
     /// Set by the capture thread once the app has exited: it captures
     /// nothing more, and has given the app's processes back their output.
     pub(crate) exited: AtomicBool,
@@ -171,6 +249,7 @@ impl SourceInner {
             stop: Arc::new(AtomicBool::new(false)),
             plan: Mutex::default(),
             direct: AtomicBool::new(false),
+            on_channel_device: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             #[cfg(windows)]
             routed: Mutex::default(),
@@ -318,8 +397,7 @@ pub struct Mixer {
     render_stop: Arc<AtomicBool>,
     bus_tap: SharedTap,
     mic_cleanup: Arc<MicCleanup>,
-    /// See [`Self::set_silent_output`].
-    silent_output: Arc<Mutex<Option<String>>>,
+    outputs: MovedOutputs,
     /// What the platform set up for the mixer (on Linux, the virtual mic);
     /// taken down with it.
     _platform: platform::MixerSetup,
@@ -337,7 +415,7 @@ impl Mixer {
         let master_level = Arc::new(AtomicF32::new(0.0));
         let render_stop = Arc::new(AtomicBool::new(false));
         let bus_tap: SharedTap = Arc::new(Mutex::new(None));
-        let silent_output = Arc::new(Mutex::new(None));
+        let outputs = MovedOutputs::default();
 
         {
             let sources = sources.clone();
@@ -346,7 +424,7 @@ impl Mixer {
             let master_level = master_level.clone();
             let render_stop = render_stop.clone();
             let bus_tap = bus_tap.clone();
-            let silent_output = silent_output.clone();
+            let outputs = outputs.clone();
             std::thread::Builder::new()
                 .name("mixer-render".into())
                 .spawn(move || {
@@ -357,12 +435,22 @@ impl Mixer {
                         master_level,
                         render_stop,
                         bus_tap,
-                        silent_output,
+                        outputs,
                     ) {
                         eprintln!("mixer render thread exited with error: {error:?}");
                     }
                 })
                 .expect("spawn mixer render thread");
+        }
+        #[cfg(windows)]
+        {
+            let buses = buses.clone();
+            let outputs = outputs.clone();
+            let stop = render_stop.clone();
+            std::thread::Builder::new()
+                .name("mixer-own-devices".into())
+                .spawn(move || watch_own_devices(buses, outputs, stop))
+                .expect("spawn own devices thread");
         }
 
         Ok(Self {
@@ -374,9 +462,18 @@ impl Mixer {
             render_stop,
             bus_tap,
             mic_cleanup: Arc::default(),
-            silent_output,
+            outputs,
             _platform: platform_setup,
         })
+    }
+
+    /// Each channel's own Sonora device (Windows, with Sonora's driver; see
+    /// [`crate::virtual_devices`]) as device ids by bus: apps playing on one
+    /// are heard through its channel, so it's never an output for a channel.
+    /// Found within a few seconds of starting, or of a channel's bus being
+    /// created; empty without the driver.
+    pub fn channel_devices(&self) -> HashMap<String, String> {
+        self.outputs.own.lock().unwrap().by_bus.clone()
     }
 
     /// An output nobody listens to (a monitor's unused speakers, say), or
@@ -386,11 +483,11 @@ impl Mixer {
     /// this output, they play their own sound there at full volume instead,
     /// once they open their sound again (Windows' per-app output setting).
     pub fn set_silent_output(&self, device_id: Option<String>) {
-        *self.silent_output.lock().unwrap() = device_id;
+        *self.outputs.silent.lock().unwrap() = device_id;
     }
 
     pub fn silent_output(&self) -> Option<String> {
-        self.silent_output.lock().unwrap().clone()
+        self.outputs.silent.lock().unwrap().clone()
     }
 
     /// The microphone's noise removal settings and before/after test.
@@ -791,6 +888,9 @@ fn swap_in_mic(sources: &mut HashMap<u64, Arc<SourceInner>>, id: u64, mic: Arc<S
 impl Drop for Mixer {
     fn drop(&mut self) {
         self.render_stop.store(true, Ordering::Relaxed);
+        for recording in self.outputs.recordings.lock().unwrap().values() {
+            recording.source.stop.store(true, Ordering::Relaxed);
+        }
         // Closing the mixer must never leave an app turned down (or moved).
         let sources = self.sources.lock().unwrap();
         for source in sources.values() {
@@ -802,14 +902,106 @@ impl Drop for Mixer {
     }
 }
 
+/// How often Sonora's own devices are looked for again: the driver
+/// installed, a device turned off or back on, Windows' default output
+/// changed.
+#[cfg(windows)]
+const OWN_DEVICES_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Runs on its own thread until `stop`: records each channel's own Sonora
+/// device into its bus (see [`crate::virtual_devices`]), starting and
+/// stopping recordings as devices come and go, and works out where "System
+/// default" plays (see [`OwnDevices::default_output`]).
+#[cfg(windows)]
+fn watch_own_devices(
+    buses: Arc<Mutex<HashMap<String, Arc<BusInner>>>>,
+    outputs: MovedOutputs,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(_com) = crate::com::ComGuard::init() else { return };
+    let MovedOutputs { recordings: channel_recordings, own: own_devices, .. } = outputs;
+    // The last default output that wasn't one of the recorded devices.
+    let mut last_real_default: Option<String> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let bus_names: HashSet<String> = buses.lock().unwrap().keys().cloned().collect();
+        let wanted: HashMap<String, String> = crate::virtual_devices::virtual_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|device| bus_names.contains(device.channel))
+            .map(|device| (device.channel.to_string(), device.id))
+            .collect();
+        channel_recordings.lock().unwrap().retain(|bus, recording| {
+            let keep = wanted.get(bus) == Some(&recording.device_id) && !recording.source.exited.load(Ordering::Relaxed);
+            if !keep {
+                recording.source.stop.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        for (bus, device_id) in &wanted {
+            if channel_recordings.lock().unwrap().contains_key(bus) {
+                continue;
+            }
+            let source = Arc::new(SourceInner::new(None, format!("Sonora - {bus}"), bus.clone(), None, 1.0, false));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (thread_source, thread_device) = (source.clone(), device_id.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("record-{bus}"))
+                .spawn(move || crate::virtual_devices::run_device_recording(thread_device, thread_source, ready_tx));
+            if spawned.is_err() {
+                continue;
+            }
+            if let Ok(Ok(())) = ready_rx.recv_timeout(Duration::from_secs(5)) {
+                let recording = ChannelRecording { device_id: device_id.clone(), source };
+                channel_recordings.lock().unwrap().insert(bus.clone(), recording);
+            } else {
+                source.stop.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let by_bus: HashMap<String, String> = channel_recordings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(bus, recording)| (bus.clone(), recording.device_id.clone()))
+            .collect();
+        let mut devices = OwnDevices { by_bus, default_output: None };
+        match crate::devices::default_output_device_id() {
+            Ok(default) if devices.records(&default) => {
+                let outputs = crate::devices::list_output_devices().unwrap_or_default();
+                let real = |id: &String| outputs.iter().any(|output| &output.id == id) && !devices.records(id);
+                let instead = last_real_default
+                    .clone()
+                    .filter(real)
+                    .or_else(|| outputs.iter().map(|output| output.id.clone()).find(real));
+                devices.default_output = Some(instead.unwrap_or_default());
+            }
+            Ok(default) => last_real_default = Some(default),
+            Err(_) => {}
+        }
+        {
+            let mut current = own_devices.lock().unwrap();
+            if **current != devices {
+                *current = Arc::new(devices);
+            }
+        }
+
+        let until = Instant::now() + OWN_DEVICES_INTERVAL;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    for recording in channel_recordings.lock().unwrap().values() {
+        recording.source.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// One bus as seen by a single render tick.
 struct BusSnapshot {
     name: String,
     bus: Arc<BusInner>,
     members: Vec<Arc<SourceInner>>,
-    /// For each member, whether it plays straight on the device itself
-    /// (see [`SourceInner::direct`]).
-    members_direct: Vec<bool>,
+    /// What the render loop does with each member.
+    roles: Vec<Role>,
     device_id: Option<String>,
     /// Whether the bus's own device opened (rather than its fallback).
     device_ok: bool,
@@ -825,25 +1017,50 @@ struct BusSnapshot {
 /// An app turned above 100% overall still needs the mixer to boost it. Where
 /// the mixer can't capture apps (`can_process` false: Windows 10), direct is
 /// all there is: the EQ, surround and boosts don't reach them.
-fn update_route_plans(bus_snapshot: &[BusSnapshot], master_gain: f32, can_process: bool, silent_output: Option<&str>) {
+///
+/// A channel with its own Sonora device (`channel_devices`, by bus) can
+/// process apps without capturing them, Windows 10 included: an app that
+/// doesn't play direct plays on that device at its own volume, and the
+/// mixer processes the device's recording. Only an app above 100% (which
+/// Windows can't play louder) is still captured and turned down instead.
+fn update_route_plans(
+    bus_snapshot: &[BusSnapshot],
+    master_gain: f32,
+    can_process: bool,
+    silent_output: Option<&str>,
+    channel_devices: &HashMap<String, String>,
+) {
     for snapshot in bus_snapshot {
         let bus = &snapshot.bus;
+        let channel_device = channel_devices.get(&snapshot.name);
         let flat = bus.eq.lock().unwrap().is_flat();
         let surround = bus.surround.lock().unwrap().settings().enabled;
         let bus_direct = snapshot.device_ok
-            && ((flat && !surround) || !can_process)
+            && ((flat && !surround) || !(can_process || channel_device.is_some()))
             && !snapshot.send
             && bus.heard.load(Ordering::Relaxed);
         bus.direct.store(bus_direct, Ordering::Relaxed);
         let bus_volume = if bus.muted.load(Ordering::Relaxed) { 0.0 } else { bus.gain.load() * master_gain };
         for source in snapshot.members.iter().filter(|source| source.pid.is_some()) {
-            let volume = if source.muted.load(Ordering::Relaxed) { 0.0 } else { source.gain.load() * bus_volume };
+            let app_volume = if source.muted.load(Ordering::Relaxed) { 0.0 } else { source.gain.load() };
+            let volume = app_volume * bus_volume;
             let direct = bus_direct && (volume <= 1.0 + 1e-3 || !can_process);
+            let channel_device =
+                channel_device.filter(|_| !direct && (app_volume <= 1.0 + 1e-3 || !can_process)).cloned();
             // Never on the very device the channel plays on: it'd be heard twice.
             let park = silent_output
-                .filter(|silent| !direct && can_process && snapshot.device_id.as_deref() != Some(*silent))
+                .filter(|silent| {
+                    !direct && can_process && channel_device.is_none() && snapshot.device_id.as_deref() != Some(*silent)
+                })
                 .map(str::to_string);
-            let plan = RoutePlan { direct, device: snapshot.device_id.clone(), volume: volume.min(1.0), park };
+            let plan = RoutePlan {
+                direct,
+                device: snapshot.device_id.clone(),
+                volume: volume.min(1.0),
+                park,
+                channel_device,
+                app_volume: app_volume.min(1.0),
+            };
             let mut current = source.plan.lock().unwrap();
             if *current != plan {
                 *current = plan;
@@ -891,7 +1108,7 @@ fn run_render_loop(
     master_level: Arc<AtomicF32>,
     stop: Arc<AtomicBool>,
     bus_tap: SharedTap,
-    silent_output: Arc<Mutex<Option<String>>>,
+    outputs: MovedOutputs,
 ) -> Result<()> {
     let _thread = platform::audio_thread()?;
     let mut device_outputs: HashMap<Option<String>, DeviceOutput> = HashMap::new();
@@ -907,29 +1124,46 @@ fn run_render_loop(
     let mut blocks: Vec<Vec<f32>> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
+        // Where "System default" plays: never one of the recorded devices.
+        let own = outputs.own.lock().unwrap().clone();
+        let default_key = own.default_output.clone();
         // Snapshot once per render tick (not per sample), grouped by bus so
         // each bus's EQ runs once on that bus's own summed signal.
         let mut bus_snapshot: Vec<BusSnapshot> = {
             let sources = sources.lock().unwrap();
+            let channel_recordings = outputs.recordings.lock().unwrap();
             let buses = buses.lock().unwrap();
             buses
                 .iter()
                 .map(|(name, bus)| {
-                    let device_id = bus.device_id.lock().unwrap().clone();
+                    // A channel never plays on a device a channel records: it
+                    // would come back in. It plays on the default instead.
+                    let device_id = bus
+                        .device_id
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .filter(|id| !own.records(id))
+                        .or_else(|| default_key.clone());
                     let priority = *bus.priority.lock().unwrap();
                     let send = bus.send.load(Ordering::Relaxed);
                     let monitor = bus.monitor.load(Ordering::Relaxed);
-                    let members: Vec<Arc<SourceInner>> = sources
+                    let mut members: Vec<Arc<SourceInner>> = sources
                         .values()
                         .filter(|s| *s.bus.lock().unwrap() == *name)
                         .cloned()
                         .collect();
-                    let members_direct = members.iter().map(|s| s.direct.load(Ordering::Relaxed)).collect();
+                    let mut roles: Vec<Role> = members.iter().map(|s| Role::of(s)).collect();
+                    // What apps play on the channel's own device.
+                    if let Some(recording) = channel_recordings.get(name) {
+                        members.push(recording.source.clone());
+                        roles.push(Role::Played);
+                    }
                     BusSnapshot {
                         name: name.clone(),
                         bus: bus.clone(),
                         members,
-                        members_direct,
+                        roles,
                         device_id,
                         device_ok: false,
                         priority,
@@ -973,31 +1207,37 @@ fn run_render_loop(
                 && !snapshot.send
                 && snapshot.bus.fallback_to_default.load(Ordering::Relaxed)
             {
-                snapshot.device_id = None;
-                ensure_open(&None);
+                snapshot.device_id = default_key.clone();
+                ensure_open(&default_key);
             }
         }
         let master_gain_value = master_gain.load();
-        let monitoring = bus_snapshot.iter().any(|s| s.monitor && s.device_id.is_some());
+        let monitoring = bus_snapshot.iter().any(|s| s.monitor && s.device_id != default_key);
         if monitoring {
-            ensure_open(&None);
+            ensure_open(&default_key);
         } else {
             monitor_queue.clear();
         }
         device_outputs.retain(|device_id, _| {
-            bus_snapshot.iter().any(|s| s.device_id == *device_id) || (device_id.is_none() && monitoring)
+            bus_snapshot.iter().any(|s| s.device_id == *device_id) || (*device_id == default_key && monitoring)
         });
         // Never the default output: that's heard.
-        let default_id = device_outputs.get(&None).and_then(|default| default.endpoint_id()).map(str::to_string);
-        let silent = silent_output.lock().unwrap().clone().filter(|silent| Some(silent) != default_id.as_ref());
-        update_route_plans(&bus_snapshot, master_gain_value, platform::per_app_capture_supported(), silent.as_deref());
+        let default_id = device_outputs.get(&default_key).and_then(|default| default.endpoint_id()).map(str::to_string);
+        let silent = outputs.silent.lock().unwrap().clone().filter(|silent| Some(silent) != default_id.as_ref());
+        update_route_plans(
+            &bus_snapshot,
+            master_gain_value,
+            platform::per_app_capture_supported(),
+            silent.as_deref(),
+            &own.by_bus,
+        );
         // A monitor copy plays on the default device. When that's the very
         // device the bus plays on (Windows' default output set to the
         // virtual cable), the copy would land there too, a few ms after the
         // first: a doubled voice. So it's skipped.
-        if let Some(default) = device_outputs.get(&None) {
+        if let Some(default) = device_outputs.get(&default_key) {
             for snapshot in &mut bus_snapshot {
-                if snapshot.device_id.is_some() && snapshot.device_id.as_deref() == default.endpoint_id() {
+                if snapshot.device_id != default_key && snapshot.device_id.as_deref() == default.endpoint_id() {
                     snapshot.monitor = false;
                 }
             }
@@ -1012,7 +1252,7 @@ fn run_render_loop(
             let playing = device_outputs.contains_key(&snapshot.device_id);
             let limit = ms_to_frames(queue_limit_ms(snapshot.priority)) as usize * CHANNELS;
             let keep = ms_to_frames(device_target_ms(snapshot.priority)) as usize * CHANNELS;
-            for (source, &direct) in snapshot.members.iter().zip(&snapshot.members_direct) {
+            for (source, &role) in snapshot.members.iter().zip(&snapshot.roles) {
                 let mut samples = source.samples.lock().unwrap();
                 if !playing {
                     samples.clear();
@@ -1020,7 +1260,7 @@ fn run_render_loop(
                     let excess = samples.len() - keep;
                     samples.drain(..excess - excess % CHANNELS);
                 }
-                if !direct {
+                if role == Role::Played {
                     let ms = samples.len() as f32 / CHANNELS as f32 / SAMPLE_RATE * 1000.0;
                     queued_ms[bus_idx] = Some(queued_ms[bus_idx].unwrap_or(0.0).max(ms));
                 }
@@ -1033,7 +1273,7 @@ fn run_render_loop(
                 // The default device also carries monitored buses.
                 let target = bus_snapshot
                     .iter()
-                    .filter(|s| &s.device_id == device_id || (device_id.is_none() && s.monitor))
+                    .filter(|s| &s.device_id == device_id || (*device_id == default_key && s.monitor))
                     .map(|s| device_target_ms(s.priority))
                     .fold(f32::MAX, f32::min);
                 (device_id.clone(), ms_to_frames(target))
@@ -1096,10 +1336,13 @@ fn run_render_loop(
                     block.clear();
                     let mut buffer = source.samples.lock().unwrap();
                     let take = wanted.min(buffer.len() - buffer.len() % CHANNELS);
-                    if snapshot.members_direct[src_idx] {
+                    if snapshot.roles[src_idx] == Role::Direct {
                         // Its own volume (and mute) is already in it.
                         let correction = direct_correction(bus_volume);
                         block.extend(buffer.drain(..take).map(|sample| sample * correction));
+                    } else if snapshot.roles[src_idx] == Role::Metered {
+                        // At its own volume, as the mixer would meter it.
+                        block.extend(buffer.drain(..take));
                     } else if source.muted.load(Ordering::Relaxed) {
                         buffer.drain(..take);
                     } else {
@@ -1126,7 +1369,7 @@ fn run_render_loop(
                 let mut device_mix = [0.0f32; CHANNELS];
                 // Send buses aren't changed by the master volume.
                 let mut send_mix = [0.0f32; CHANNELS];
-                if device_id.is_none() {
+                if *device_id == default_key {
                     for m in device_mix.iter_mut() {
                         *m += monitor_queue.pop_front().unwrap_or(0.0);
                     }
@@ -1137,7 +1380,7 @@ fn run_render_loop(
                     BusSnapshot {
                         bus,
                         members,
-                        members_direct,
+                        roles,
                         device_id: bus_device,
                         ..
                     },
@@ -1155,11 +1398,16 @@ fn run_render_loop(
                         let Some(samples) = block.get(frame * CHANNELS..(frame + 1) * CHANNELS) else {
                             continue;
                         };
-                        let mix = if members_direct[src_idx] { &mut direct_mix } else { &mut played_mix };
-                        let mut local_peak = 0.0f32;
-                        for (channel_mix, &sample) in mix.iter_mut().zip(samples) {
-                            *channel_mix += sample;
-                            local_peak = local_peak.max(sample.abs());
+                        let mix = match roles[src_idx] {
+                            Role::Played => Some(&mut played_mix),
+                            Role::Direct => Some(&mut direct_mix),
+                            Role::Metered => None,
+                        };
+                        let local_peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+                        if let Some(mix) = mix {
+                            for (channel_mix, &sample) in mix.iter_mut().zip(samples) {
+                                *channel_mix += sample;
+                            }
                         }
                         source_peaks[bus_idx][src_idx] =
                             source_peaks[bus_idx][src_idx].max(local_peak);
@@ -1195,7 +1443,7 @@ fn run_render_loop(
                                 *m += b * bus_gain;
                             }
                         }
-                        if bus_snapshot[bus_idx].monitor && bus_device.is_some() {
+                        if bus_snapshot[bus_idx].monitor && *bus_device != default_key {
                             monitor_queue.extend(played_mix.iter().map(|b| b * bus_gain));
                         }
                     }
@@ -1332,14 +1580,14 @@ mod tests {
             name: "Game".into(),
             bus: bus.clone(),
             members: vec![app.clone()],
-            members_direct: vec![false],
+            roles: vec![Role::Played],
             device_id: bus.device_id.lock().unwrap().clone(),
             device_ok,
             priority: Priority::High,
             send: bus.send.load(Ordering::Relaxed),
             monitor: false,
         };
-        update_route_plans(&[snapshot], master, can_process, None);
+        update_route_plans(&[snapshot], master, can_process, None, &HashMap::new());
         app.plan.lock().unwrap().clone()
     }
 
@@ -1353,14 +1601,14 @@ mod tests {
                 name: "Game".into(),
                 bus: game.clone(),
                 members: vec![app.clone()],
-                members_direct: vec![false],
+                roles: vec![Role::Played],
                 device_id: game.device_id.lock().unwrap().clone(),
                 device_ok: true,
                 priority: Priority::High,
                 send: false,
                 monitor: false,
             };
-            update_route_plans(&[snapshot], 1.0, can_process, Some(silent));
+            update_route_plans(&[snapshot], 1.0, can_process, Some(silent), &HashMap::new());
             app.plan.lock().unwrap().clone()
         };
         assert_eq!(plan_with("unused-hdmi", true).park.as_deref(), Some("unused-hdmi"));
@@ -1378,12 +1626,13 @@ mod tests {
         game.gain.store(0.5);
         app.gain.store(0.8);
         let plan = plan_for(&game, &app, true, 1.0);
-        assert_eq!(plan, RoutePlan { direct: true, device: Some("headset".into()), volume: 0.4, park: None });
+        let direct = RoutePlan { direct: true, device: Some("headset".into()), volume: 0.4, app_volume: 0.8, ..RoutePlan::default() };
+        assert_eq!(plan, direct);
         assert!(game.direct.load(Ordering::Relaxed));
 
         // Muted, it still plays direct, at no volume.
         game.muted.store(true, Ordering::Relaxed);
-        assert_eq!(plan_for(&game, &app, true, 1.0), RoutePlan { direct: true, device: Some("headset".into()), volume: 0.0, park: None });
+        assert_eq!(plan_for(&game, &app, true, 1.0), RoutePlan { volume: 0.0, ..direct });
         game.muted.store(false, Ordering::Relaxed);
 
         // Above 100% overall, only the mixer can boost it.
@@ -1416,9 +1665,72 @@ mod tests {
         app.gain.store(2.0);
         // The EQ and the boost can't reach it, but its volume is capped.
         let plan = plan_where(&game, &app, true, 1.0, false);
-        assert_eq!(plan, RoutePlan { direct: true, device: Some("headset".into()), volume: 1.0, park: None });
+        let expected = RoutePlan { direct: true, device: Some("headset".into()), volume: 1.0, app_volume: 1.0, ..RoutePlan::default() };
+        assert_eq!(plan, expected);
         // A bus without its device still can't play it.
         assert!(!plan_where(&game, &app, false, 1.0, false).direct);
+    }
+
+    /// The plan for one app on `bus` after a tick, the channel having its
+    /// own Sonora device, a silent output set too.
+    fn plan_with_own_device(bus: &Arc<BusInner>, app: &Arc<SourceInner>, can_process: bool) -> RoutePlan {
+        let snapshot = BusSnapshot {
+            name: "Game".into(),
+            bus: bus.clone(),
+            members: vec![app.clone()],
+            roles: vec![Role::Played],
+            device_id: bus.device_id.lock().unwrap().clone(),
+            device_ok: true,
+            priority: Priority::High,
+            send: false,
+            monitor: false,
+        };
+        let own = HashMap::from([("Game".to_string(), "sonora-game".to_string())]);
+        update_route_plans(&[snapshot], 1.0, can_process, Some("unused-hdmi"), &own);
+        app.plan.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn apps_the_mixer_processes_play_on_their_channels_own_device() {
+        let (game, app) = (bus(), source(Some(100), "Game"));
+        app.gain.store(0.8);
+        game.eq.lock().unwrap().set_band(2, raised(3.0));
+        let plan = plan_with_own_device(&game, &app, true);
+        assert!(!plan.direct);
+        assert_eq!(plan.channel_device.as_deref(), Some("sonora-game"));
+        assert_eq!(plan.app_volume, 0.8, "at its own volume: the channel's is the mixer's");
+        assert_eq!(plan.park, None, "it plays where the mixer hears it, not on the silent output");
+
+        // Muted, it plays there silently.
+        app.muted.store(true, Ordering::Relaxed);
+        assert_eq!(plan_with_own_device(&game, &app, true).app_volume, 0.0);
+        app.muted.store(false, Ordering::Relaxed);
+
+        // Above 100%, Windows can't play it louder: captured and turned down.
+        app.gain.store(1.5);
+        let boosted = plan_with_own_device(&game, &app, true);
+        assert_eq!(boosted.channel_device, None);
+        assert_eq!(boosted.park.as_deref(), Some("unused-hdmi"));
+        app.gain.store(0.8);
+
+        // With nothing to process, it still plays direct, on the real device.
+        game.eq.lock().unwrap().set_band(2, raised(0.0));
+        let flat = plan_with_own_device(&game, &app, true);
+        assert!(flat.direct);
+        assert_eq!(flat.channel_device, None);
+    }
+
+    #[test]
+    fn without_app_capture_a_channels_own_device_still_brings_the_eq() {
+        let (game, app) = (bus(), source(Some(100), "Game"));
+        game.eq.lock().unwrap().set_band(2, raised(3.0));
+        app.gain.store(2.0);
+        let plan = plan_with_own_device(&game, &app, false);
+        assert!(!plan.direct);
+        assert!(!game.direct.load(Ordering::Relaxed));
+        assert_eq!(plan.channel_device.as_deref(), Some("sonora-game"));
+        assert_eq!(plan.app_volume, 1.0, "as loud as Windows plays it");
+        assert_eq!(plan.park, None);
     }
 
     #[test]

@@ -23,7 +23,9 @@ impl StreamsWindow {
         self.open = true;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, mixer: &Mixer, outputs: &[AudioDevice], buses: &[BusInfo]) {
+    /// `own_devices`: the channels have their own Sonora devices, where
+    /// apps play at their own volume instead of being turned down.
+    pub fn show(&mut self, ctx: &egui::Context, mixer: &Mixer, outputs: &[AudioDevice], buses: &[BusInfo], own_devices: bool) {
         if !self.open {
             return;
         }
@@ -36,6 +38,16 @@ impl StreamsWindow {
                      sound down while it plays its copy through the EQ, so the stream is silent.",
                 );
                 ui.add_space(4.0);
+                if own_devices {
+                    ui.label(
+                        egui::RichText::new(
+                            "With Sonora's own devices, apps play there at their own volume instead, so streams have \
+                             their sound already. Only an app turned above 100% is still turned down.",
+                        )
+                        .color(theme::accent()),
+                    );
+                    ui.add_space(4.0);
+                }
                 if !audio_engine::per_app_capture_supported() {
                     ui.label(
                         egui::RichText::new("On your Windows apps keep their full volume, so streams have their sound already.")

@@ -31,6 +31,8 @@ pub mod render;
 pub mod session_volume;
 #[cfg(windows)]
 pub mod sessions;
+#[cfg(windows)]
+pub mod virtual_devices;
 
 #[cfg(target_os = "linux")]
 pub mod pulse;

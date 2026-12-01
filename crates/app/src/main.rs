@@ -1,7 +1,7 @@
 // Release builds are a GUI app only: no console window alongside.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,6 +101,9 @@ struct MixerApp {
     available_sessions: Vec<AvailableSession>,
     last_session_refresh: Instant,
     output_devices: Vec<AudioDevice>,
+    /// Each channel's own Sonora device (with Sonora's driver), by bus: its
+    /// name in Windows. Left out of `output_devices`.
+    own_devices: HashMap<String, String>,
     input_devices: Vec<AudioDevice>,
     last_device_refresh: Instant,
     last_route_recovery: Instant,
@@ -182,6 +185,7 @@ impl MixerApp {
             available_sessions: Vec::new(),
             last_session_refresh: Instant::now() - SESSION_REFRESH_INTERVAL,
             output_devices: Vec::new(),
+            own_devices: HashMap::new(),
             input_devices: Vec::new(),
             last_device_refresh: Instant::now() - DEVICE_REFRESH_INTERVAL,
             last_route_recovery: Instant::now(),
@@ -326,7 +330,17 @@ impl MixerApp {
                     });
                 }
                 self.priority_row(ui, selected, bus);
-                route_note(ui, bus);
+                route_note(ui, bus, self.own_devices.contains_key(selected));
+                if let Some(own) = self.own_devices.get(selected) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Any app set to play on \"{own}\" (in its own settings, or Windows' volume mixer) is \
+                             heard through this channel."
+                        ))
+                        .small()
+                        .color(theme::text_muted()),
+                    );
+                }
             });
         }
         if selected == "Mic" {
@@ -413,15 +427,18 @@ impl MixerApp {
                     };
                     ui.label(egui::RichText::new(why).small().color(theme::text_muted()));
                 } else if !bus.direct && source.direct {
-                    // Waiting to move to the silent output (Discord streams).
-                    ui.label(
-                        egui::RichText::new(
-                            "Plays without this channel's EQ until it opens its sound again, so streams of it keep \
-                             their sound. Restart it to hear the EQ.",
-                        )
-                        .small()
-                        .color(theme::text_muted()),
-                    );
+                    // Waiting to move to the channel's own device, or to the
+                    // silent output (Discord streams).
+                    let why = match self.own_devices.get(&source.bus) {
+                        Some(own) => format!(
+                            "Plays without this channel's EQ until it opens its sound again and moves to \"{own}\". \
+                             Restart it to hear the EQ."
+                        ),
+                        None => "Plays without this channel's EQ until it opens its sound again, so streams of it \
+                                 keep their sound. Restart it to hear the EQ."
+                            .to_string(),
+                    };
+                    ui.label(egui::RichText::new(why).small().color(theme::text_muted()));
                 }
             });
         }
@@ -556,13 +573,15 @@ impl MixerApp {
 }
 
 /// Under an app channel's priority: whether its apps play straight on its
-/// device (no added delay) or through Sonora, and why.
-fn route_note(ui: &mut egui::Ui, bus: &audio_engine::BusInfo) {
+/// device (no added delay) or through Sonora, and why. `own_device`: the
+/// channel has its own Sonora device, which brings it the EQ even where
+/// Windows can't record single apps.
+fn route_note(ui: &mut egui::Ui, bus: &audio_engine::BusInfo, own_device: bool) {
     let eq_on = bus.eq_enabled && bus.eq.iter().any(EqBand::shapes);
     let surround_on = SURROUND_SHOWN && bus.surround.enabled;
     let processing =
         if SURROUND_SHOWN { "The EQ, surround and turning an app above 100%" } else { "The EQ and turning an app above 100%" };
-    let (text, color) = if !audio_engine::per_app_capture_supported() {
+    let (text, color) = if !audio_engine::per_app_capture_supported() && !own_device {
         (
             format!(
                 "Your Windows can't record single apps (that needs Windows 11), so apps here play straight on the \
@@ -671,7 +690,15 @@ impl MixerApp {
             return;
         }
         self.last_device_refresh = Instant::now();
-        if let Ok(devices) = list_output_devices() {
+        if let Ok(mut devices) = list_output_devices() {
+            // Sonora's own devices are where apps play to be heard through a
+            // channel, never where a channel (or your voice) plays.
+            let own = self.mixer.channel_devices();
+            self.own_devices = own
+                .iter()
+                .filter_map(|(bus, id)| Some((bus.clone(), devices.iter().find(|device| &device.id == id)?.name.clone())))
+                .collect();
+            devices.retain(|device| !own.values().any(|id| *id == device.id));
             self.output_devices = devices;
         }
         if let Ok(devices) = list_input_devices() {
@@ -965,7 +992,7 @@ impl eframe::App for MixerApp {
         }
         self.colors_window.show(ui.ctx());
         #[cfg(windows)]
-        self.streams_window.show(ui.ctx(), &self.mixer, &self.output_devices, &self.mixer.buses());
+        self.streams_window.show(ui.ctx(), &self.mixer, &self.output_devices, &self.mixer.buses(), !self.own_devices.is_empty());
         self.about_window.show(ui.ctx(), &self.mixer);
         if let Some(guide::Outcome::Done) = self.guide.show(ui.ctx(), &self.clip_hotkey()) {
             self.tab = Tab::Mixer;
