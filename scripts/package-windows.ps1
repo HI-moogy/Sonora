@@ -17,6 +17,8 @@ python scripts/third_party_notices.py --target x86_64-pc-windows-msvc | Out-File
 if ($LASTEXITCODE -ne 0) { throw 'third-party notices failed' }
 
 $env:SONORA_NOTICES = $notices
+# Packages update themselves from GitHub's releases; builds from source don't.
+$env:SONORA_UPDATES = '1'
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release --locked -p app --target-dir $targetDir
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }

@@ -173,6 +173,23 @@ pub struct Presets {
     pub colors: Option<ThemeColors>,
     #[serde(default)]
     pub guide: GuideState,
+    #[serde(default)]
+    pub updates: UpdateSettings,
+}
+
+/// How Sonora updates itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Download and install new versions without asking; each starts the
+    /// next time Sonora does. On unless you turn it off.
+    pub automatic: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { automatic: true }
+    }
 }
 
 /// Whether you've been through the getting-started guide.
@@ -847,7 +864,7 @@ fn parse_sections(text: &str) -> (Presets, Vec<String>) {
             T::default()
         })
     }
-    let (eq, moments, mixer, eq_presets, mic, colors, guide) = (
+    let (eq, moments, mixer, eq_presets, mic, colors, guide, updates) = (
         section("eq"),
         section("moments"),
         section("mixer"),
@@ -855,6 +872,7 @@ fn parse_sections(text: &str) -> (Presets, Vec<String>) {
         section("mic"),
         section("colors"),
         section("guide"),
+        section("updates"),
     );
     let presets = Presets {
         eq: parse("EQ", eq, &mut broken),
@@ -864,6 +882,7 @@ fn parse_sections(text: &str) -> (Presets, Vec<String>) {
         mic: parse("microphone noise removal", mic, &mut broken),
         colors: parse("colors", colors, &mut broken),
         guide: parse("guide", guide, &mut broken),
+        updates: parse("updates", updates, &mut broken),
     };
     (presets, broken)
 }
@@ -890,6 +909,15 @@ mod tests {
         assert_eq!(presets.eq["Game"].bands.iter().find(|band| band.freq == 100.0).map(|band| band.gain_db), Some(1.0));
         assert_eq!(presets.moments, MomentsConfig::default());
         assert_eq!(presets.mixer, MixerSetup::default());
+    }
+
+    #[test]
+    fn updates_are_automatic_unless_turned_off() {
+        let (from_before_updates, broken) = parse_sections(r#"{ "guide": { "seen": true } }"#);
+        assert!(broken.is_empty());
+        assert!(from_before_updates.updates.automatic);
+        let (turned_off, _) = parse_sections(r#"{ "updates": { "automatic": false } }"#);
+        assert!(!turned_off.updates.automatic);
     }
 
     #[test]

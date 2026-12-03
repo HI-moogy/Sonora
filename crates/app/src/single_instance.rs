@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM};
@@ -23,18 +24,26 @@ impl Drop for InstanceLock {
     }
 }
 
-/// Returns the lock if this is the only running instance; otherwise brings
-/// the existing instance's window to the front and returns `None`.
-pub fn acquire() -> Option<InstanceLock> {
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\sonora-single-instance")) }.ok()?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+/// Returns the lock if this is the only running instance, waiting up to
+/// `wait` for another to quit (an update starts the new version just before
+/// the old one quits). Otherwise brings the existing instance's window to
+/// the front and returns `None`.
+pub fn acquire(wait: Duration) -> Option<InstanceLock> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let handle = unsafe { CreateMutexW(None, false, w!("Local\\sonora-single-instance")) }.ok()?;
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return Some(InstanceLock(handle));
+        }
         unsafe {
             let _ = CloseHandle(handle);
         }
-        focus_existing_window();
-        return None;
+        if Instant::now() >= deadline {
+            focus_existing_window();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Some(InstanceLock(handle))
 }
 
 struct Search {

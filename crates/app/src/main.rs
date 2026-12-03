@@ -48,6 +48,7 @@ mod support;
 mod theme;
 #[cfg_attr(target_os = "linux", path = "tray_linux.rs")]
 mod tray;
+mod updates;
 
 use eq_editor::EqEditor;
 use meter::level_meter;
@@ -131,6 +132,7 @@ struct MixerApp {
     #[cfg(windows)]
     streams_window: streams::StreamsWindow,
     about_window: support::AboutWindow,
+    updater: updates::Updater,
     guide: guide::Guide,
 }
 
@@ -204,6 +206,7 @@ impl MixerApp {
             #[cfg(windows)]
             streams_window: streams::StreamsWindow::default(),
             about_window: support::AboutWindow::default(),
+            updater: updates::Updater::start(ctx),
             guide: {
                 // The tour shows once, the first time Sonora opens.
                 let mut guide = guide::Guide::default();
@@ -941,6 +944,11 @@ impl eframe::App for MixerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Update now: the new version has started (it waits for this one).
+        if self.updater.take_restart() {
+            self.quitting.store(true, Ordering::Relaxed);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Closing the window hides it to the tray: routing and clip
         // recording keep running. The tray's Quit exits.
         if ui.ctx().input(|i| i.viewport().close_requested()) && !self.quitting.load(Ordering::Relaxed) {
@@ -994,6 +1002,7 @@ impl eframe::App for MixerApp {
         #[cfg(windows)]
         self.streams_window.show(ui.ctx(), &self.mixer, &self.output_devices, &self.mixer.buses(), !self.own_devices.is_empty());
         self.about_window.show(ui.ctx(), &self.mixer);
+        self.updater.show(ui.ctx());
         if let Some(guide::Outcome::Done) = self.guide.show(ui.ctx(), &self.clip_hotkey()) {
             self.tab = Tab::Mixer;
             self.selected_bus = None;
@@ -1008,7 +1017,13 @@ impl eframe::App for MixerApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Sonora").size(21.0).strong().color(theme::text()));
-                    ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().color(theme::text_muted()));
+                    let version = egui::Label::new(
+                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().color(theme::text_muted()),
+                    );
+                    if ui.add(version.sense(egui::Sense::click())).on_hover_text("Updates").clicked() {
+                        self.updater.open();
+                    }
+                    self.updater.badge(ui);
                     ui.add_space(18.0);
                     // Clips are Windows-only for now.
                     let tabs: &[(Tab, &str)] =
@@ -1045,6 +1060,10 @@ impl eframe::App for MixerApp {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button("Updates…").clicked() {
+                            self.updater.open();
+                            ui.close();
+                        }
                         if ui.button("About and bug reports…").clicked() {
                             self.about_window.open();
                             ui.close();
@@ -1239,7 +1258,10 @@ fn x11_usable() -> bool {
 
 fn main() -> eframe::Result<()> {
     support::install_crash_reports();
-    let Some(_instance) = single_instance::acquire() else {
+    // Restarted by an update: the version before is still quitting.
+    let after_update = std::env::args().any(|arg| arg == updates::UPDATED_ARG);
+    let wait = if after_update { Duration::from_secs(60) } else { Duration::ZERO };
+    let Some(_instance) = single_instance::acquire(wait) else {
         return Ok(());
     };
     #[cfg(windows)]

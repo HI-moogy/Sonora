@@ -23,7 +23,8 @@ mkdir -p "$stage" "$root/dist"
 # The licenses go in the archive and inside the program (About and bug
 # reports > Open-source licenses).
 python3 scripts/third_party_notices.py --target x86_64-unknown-linux-gnu > "$stage/THIRD-PARTY-NOTICES.txt"
-SONORA_NOTICES="$stage/THIRD-PARTY-NOTICES.txt" cargo build --release --locked -p app
+# Packages update themselves from GitHub's releases; builds from source don't.
+SONORA_NOTICES="$stage/THIRD-PARTY-NOTICES.txt" SONORA_UPDATES=1 cargo build --release --locked -p app
 
 cp "$target_dir/release/sonora" "$stage/"
 cp crates/app/assets/icon.png "$stage/sonora.png"

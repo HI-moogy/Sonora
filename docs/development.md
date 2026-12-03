@@ -44,7 +44,11 @@ own connection, since libpulse's objects stay on one thread.
 screen (Windows only). Platform-specific app pieces have a Linux twin
 selected by `#[cfg_attr(target_os = "linux", path = ...)]`: `tray.rs` /
 `tray_linux.rs`, `autostart.rs` / `autostart_linux.rs`,
-`single_instance.rs` / `single_instance_linux.rs`. Colors come from
+`single_instance.rs` / `single_instance_linux.rs`. `updates.rs` (with
+`updates/`) is the Updates window and updating from GitHub's releases:
+downloads go through the system's curl (or wget), are checked against
+GitHub's SHA-256, and replace the running program (on Windows by renaming
+it to `<name>.old`, removed at the next start). Colors come from
 `theme.rs`, which every screen reads; nothing else hard-codes a color.
 
 ## Checks
@@ -66,6 +70,13 @@ The engine's `examples/` are Windows tools (latency and routing probes).
 2. Commit, tag `v<version>` (for example `v0.1.0-alpha.2`), and push the
    tag. The release workflow builds both packages and opens a draft release
    with them; check it and publish it.
+
+Publishing is what updates everyone: packaged copies (the scripts build
+with `SONORA_UPDATES` set; a build from source never updates itself) look
+for the newest published release with their package, `Sonora.exe` or
+`sonora-<version>-linux-x86_64.tar.gz`, and list what's new from the
+`CHANGELOG.md` sections at its tag that are newer than their own version.
+Pre-releases only reach copies that are pre-releases themselves.
 
 Linux packages are built on Ubuntu 22.04 so they run on any system with
 glibc 2.35 or newer (Ubuntu 22.04+, Mint 21+, Pop!_OS 22.04+, Fedora 36+,

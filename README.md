@@ -34,9 +34,14 @@ Get the latest build from the [Releases](../../releases) page:
 2. Windows may say "Windows protected your PC" because the app isn't signed
    yet. Click **More info**, then **Run anyway**.
 
-To update, quit Sonora (tray icon > **Quit**) and replace the file with the
-new `Sonora.exe`; **Start with Windows** keeps working. Settings live in
-`%APPDATA%\sonora`.
+Sonora updates itself: it checks for a new version when it starts and every
+6 hours, and the new version starts the next time you open Sonora (or right
+away with **Update now** in **Menu > Updates…**). Untick **Update
+automatically** there to update only when you choose. It replaces
+`Sonora.exe` where it is, so keep it in a folder you can write to (not
+Program Files); **Start with Windows** keeps working. Versions up to
+0.1.0-alpha.9 don't update themselves: quit Sonora (tray icon > **Quit**)
+and replace the file by hand. Settings live in `%APPDATA%\sonora`.
 
 Windows 11 is best. Windows 10 works too, but it can't record single apps,
 so there channels send apps straight to their device with the channel's
@@ -54,8 +59,10 @@ cd sonora-*-linux-x86_64
 
 Then open **Sonora** from your apps menu. `install.sh` installs for your
 user only (in `~/.local`), with no root needed, so it also works in the
-Steam Deck's desktop mode. Run it again to update; `./uninstall.sh` removes
-it. Settings live in `~/.config/sonora`.
+Steam Deck's desktop mode. Sonora then updates itself as on Windows (it
+needs `curl` or `wget`, which nearly every system has); running a newer
+download's `install.sh` updates it too. `./uninstall.sh` removes it.
+Settings live in `~/.config/sonora`.
 
 You need a desktop with PipeWire (with `pipewire-pulse`) or PulseAudio,
 which is every mainstream one: Ubuntu, Linux Mint, Pop!_OS, Fedora, SteamOS

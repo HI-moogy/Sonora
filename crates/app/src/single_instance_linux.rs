@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -36,24 +37,32 @@ fn socket_path() -> PathBuf {
     runtime_dir().join("sonora.sock")
 }
 
-/// Returns the lock if this is the only running instance; otherwise asks
-/// the running one to show its window and returns `None`.
-pub fn acquire() -> Option<InstanceLock> {
+/// Returns the lock if this is the only running instance, waiting up to
+/// `wait` for another to quit (an update starts the new version just before
+/// the old one quits); otherwise asks the running one to show its window
+/// and returns `None`.
+pub fn acquire(wait: Duration) -> Option<InstanceLock> {
     let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
     let Ok(file) = File::options().create(true).truncate(false).write(true).open(dir.join("sonora.lock")) else {
         // Can't tell: run rather than not at all.
         return Some(InstanceLock { _file: File::open("/dev/null").ok()? });
     };
-    match file.try_lock() {
-        Ok(()) => Some(InstanceLock { _file: file }),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            if let Ok(mut running) = UnixStream::connect(socket_path()) {
-                let _ = running.write_all(b"show");
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(InstanceLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            None
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if let Ok(mut running) = UnixStream::connect(socket_path()) {
+                    let _ = running.write_all(b"show");
+                }
+                return None;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Some(InstanceLock { _file: file }),
         }
-        Err(std::fs::TryLockError::Error(_)) => Some(InstanceLock { _file: file }),
     }
 }
 
