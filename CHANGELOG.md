@@ -6,6 +6,10 @@
 
 - **Sonora updates itself**: it checks for a new version when it starts and every 6 hours, and installs it to start the next time you open Sonora. **Menu > Updates…** (or the version next to Sonora's name) shows your version, what's new in a newer one, and **Update now** to restart into it right away; it's greyed out as **Up to date** when there's nothing newer. Untick **Update automatically** there to update only when you choose. Each download is checked against the SHA-256 GitHub publishes for it. 0.1.0-alpha.9 and older can't update themselves: replace the file by hand once more.
 
+### Fixed
+
+- **Opening Sonora right after quitting it** sometimes did nothing on Windows: Sonora was still giving apps their sound back, and the new one closed without a word. It now waits for that (up to 15 seconds) and then opens.
+
 ## 0.1.0-alpha.9 (2026-10-30)
 
 Also brings everything in 0.1.0-alpha.8, which wasn't published on its own: the 10-band EQ like SteelSeries Sonar's, Share to Discord, and saving clips with a key on its own (see [the changelog](https://github.com/HI-moogy/Sonora/blob/main/CHANGELOG.md)).
