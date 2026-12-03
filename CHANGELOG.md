@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- **The call went silent while you shared your whole screen on Discord**, as soon as anything played, with an output picked in **Menu > Discord streams…**: the share records that output too, and Sonora took that for Discord playing there and turned the call down. An app now counts as moved there only once it plays there and nowhere else.
 - **Opening Sonora right after quitting it** sometimes did nothing on Windows: Sonora was still giving apps their sound back, and the new one closed without a word. It now waits for that (up to 15 seconds) and then opens.
 
 ## 0.1.0-alpha.9 (2026-10-30)

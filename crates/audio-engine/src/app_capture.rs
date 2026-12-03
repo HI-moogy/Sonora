@@ -150,11 +150,11 @@ fn app_audio(pid: u32) -> AppAudio {
     }
 }
 
-/// Whether the app can play direct on `device` (`None`: Windows' default
-/// output), as its sessions show: while `direct`, it stays so unless it
+/// Whether the app plays on `device` (`None`: Windows' default output), as
+/// its sessions show: while `already` counted so, it stays so unless it
 /// plays on another device; otherwise it becomes so once it plays on that
 /// device and nowhere else. An app that's gone quiet keeps its route.
-fn plays_on(sessions: &[OwnedSession], device: Option<&str>, direct: bool) -> bool {
+fn plays_on(sessions: &[OwnedSession], device: Option<&str>, already: bool) -> bool {
     let target = match device {
         Some(id) => id.to_string(),
         None => match default_output_device_id() {
@@ -162,10 +162,20 @@ fn plays_on(sessions: &[OwnedSession], device: Option<&str>, direct: bool) -> bo
             Err(_) => return false,
         },
     };
-    let playing: Vec<&OwnedSession> = sessions.iter().filter(|session| session.is_playing()).collect();
-    let elsewhere = playing.iter().any(|session| session.device != target);
-    let there = playing.iter().any(|session| session.device == target);
-    !elsewhere && (direct || there)
+    plays_only_on(sessions.iter().map(|session| (session.device.as_str(), session.is_playing())), &target, already)
+}
+
+/// [`plays_on`] for sessions given as their device and whether they play.
+fn plays_only_on<'a>(sessions: impl IntoIterator<Item = (&'a str, bool)>, target: &str, already: bool) -> bool {
+    let (mut there, mut elsewhere) = (false, false);
+    for (device, _) in sessions.into_iter().filter(|&(_, playing)| playing) {
+        if device == target {
+            there = true;
+        } else {
+            elsewhere = true;
+        }
+    }
+    !elsewhere && (already || there)
 }
 
 /// Runs entirely on its own OS thread: initializes this thread's own COM
@@ -282,11 +292,15 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
             // Uncaptured, it's under the channel's volume wherever it plays:
             // it moves when it opens its audio again. Moved, it plays as it
             // is, where it is, at the channel's volume, until it plays
-            // there: turned down meanwhile, its capture would need a boost
-            // that a stream newly at full volume there would get too.
+            // there and nowhere else: turned down meanwhile, its capture
+            // would need a boost that a stream newly at full volume there
+            // would get too, and what it still plays elsewhere would be
+            // turned down unboosted. Discord sharing the whole screen
+            // records every output something plays on, the silent one
+            // included, while the call still plays on yours.
             let now_direct = match moved_to {
                 Some(target) if capture.is_some() || plan.channel_device.is_some() => {
-                    !sessions.iter().any(|s| s.device == target && s.is_playing())
+                    !plays_on(&sessions, Some(target), false)
                 }
                 _ => plan.direct && (capture.is_none() || plays_on(&sessions, plan.device.as_deref(), direct)),
             };
@@ -404,5 +418,38 @@ pub(crate) fn run_capture_thread(pid: u32, source: Arc<SourceInner>, ready_tx: m
                 let _ = capture.service.ReleaseBuffer(num_frames);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADSET: &str = "headset";
+    const SILENT: &str = "silent output";
+    const CABLE: &str = "cable";
+
+    #[test]
+    fn an_app_moved_to_the_silent_output_counts_once_it_plays_only_there() {
+        assert!(!plays_only_on([(HEADSET, true)], SILENT, false), "it still plays where it was");
+        assert!(plays_only_on([(SILENT, true), (HEADSET, false)], SILENT, false));
+        assert!(!plays_only_on([(SILENT, false)], SILENT, false), "quiet, it hasn't shown where it plays");
+    }
+
+    /// Measured: Discord sharing the whole screen records each output
+    /// something plays on, which shows as Discord playing on the silent
+    /// output and the virtual cable, while the call plays on the headset.
+    /// Counted as moved, the call was turned down and went silent.
+    #[test]
+    fn an_app_recording_the_silent_output_while_it_plays_elsewhere_has_not_moved() {
+        let sharing = [(HEADSET, true), (SILENT, true), (CABLE, true)];
+        assert!(!plays_only_on(sharing, SILENT, false));
+        assert!(!plays_only_on(sharing, SILENT, true), "nor stays moved");
+    }
+
+    #[test]
+    fn a_direct_app_stays_direct_while_quiet_and_not_once_it_plays_elsewhere() {
+        assert!(plays_only_on([(HEADSET, false)], HEADSET, true));
+        assert!(!plays_only_on([(HEADSET, true), (CABLE, true)], HEADSET, true));
     }
 }
