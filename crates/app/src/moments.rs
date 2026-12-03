@@ -19,6 +19,7 @@ use crate::clips::{self, ClipEntry, ClipList, Thumbnails};
 use crate::game_library::{self, Library};
 use crate::games::{self, AppWindow, GameFinder};
 use crate::hotkey::{self, GlobalHotkey};
+use crate::icons::{self, Icon};
 use crate::{app_label, capitalized, file_dialogs, sounds, theme, FIXED_BUSES};
 
 /// How often the clips folder (and its subfolders) is looked through again.
@@ -46,7 +47,7 @@ const RECORD_MODES: [(RecordMode, &str, &str); 3] = [
 
 /// Shown with "Whole screen, all the time". Measured on a Radeon RX 6700
 /// XT at 1080p 60 fps: its video encoder about 52% busy, nonstop.
-const SCREEN_WARNING: &str = "⚠ Heavy on your graphics card: its video encoder works nonstop, even on an idle \
+const SCREEN_WARNING: &str = "Heavy on your graphics card: its video encoder works nonstop, even on an idle \
     desktop, and Task Manager can show Sonora using half the GPU. Games lose little, since the encoder is separate \
     from what draws them, but it uses power. The other two choices record only while a game is open.";
 
@@ -410,7 +411,7 @@ impl Moments {
                     ui.horizontal(|ui| {
                         ui.heading("Clip settings");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Close settings").clicked() {
+                            if icons::close_button(ui, "Close settings").on_hover_text("Close settings").clicked() {
                                 self.show_settings = false;
                             }
                         });
@@ -517,7 +518,7 @@ impl Moments {
             }
             if mode == RecordMode::Screen {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(SCREEN_WARNING).color(theme::warning()));
+                icons::warning(ui, SCREEN_WARNING, false);
             }
         });
         if self.record_mode() != RecordMode::Screen {
@@ -693,11 +694,7 @@ impl Moments {
             "Games from Steam, Epic and other launchers, and the ones Windows knows, are found on their own. \
              If several are open, the one in front is recorded.",
         );
-        ui.add(
-            egui::TextEdit::singleline(&mut self.game_search)
-                .hint_text("🔍 Search games and apps")
-                .desired_width(f32::INFINITY),
-        );
+        icons::search_field(ui, &mut self.game_search, "Search games and apps");
         let search = self.game_search.trim().to_lowercase();
         let matches = |name: &str, path: &str| {
             search.is_empty() || name.to_lowercase().contains(&search) || path.contains(&search)
@@ -876,8 +873,8 @@ impl Moments {
                     ui.weak(meaning);
                 });
             }
-            ui.label(egui::RichText::new(SCREEN_WARNING).small().color(theme::warning()));
-            ui.weak("Until you pick, clips record the whole screen while a game is open. You can change this later in ⚙ settings.");
+            icons::warning(ui, SCREEN_WARNING, true);
+            ui.weak("Until you pick, clips record the whole screen while a game is open. You can change this later in clip settings (the gear button).");
         });
     }
 
@@ -907,9 +904,7 @@ impl Moments {
             let count = self.clips.entries.len();
             ui.weak(format!("{count} clip{} · {}", if count == 1 { "" } else { "s" }, clips::format_size(total)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let gear = ui
-                    .add(egui::Button::new(egui::RichText::new("⚙").size(18.0)).selected(self.show_settings))
-                    .on_hover_text("Clip settings");
+                let gear = icons::small_button(ui, Icon::Settings, self.show_settings, "Clip settings").on_hover_text("Clip settings");
                 if gear.clicked() {
                     if self.show_settings {
                         self.show_settings = false;
@@ -947,7 +942,7 @@ impl Moments {
                 hotkey::label(self.config.hotkey),
             ));
         } else {
-            ui.weak("Recording is off. Turn it on in ⚙ settings.");
+            ui.weak("Recording is off. Turn it on in clip settings (the gear button).");
         }
         if let Some(Err(error)) = &last_result {
             ui.colored_label(theme::danger(), format!("Couldn't save the last clip: {error}"));
@@ -1223,7 +1218,11 @@ fn clip_card(
         Some(texture) => card.add(
             egui::Image::new((texture.id(), CARD_THUMBNAIL)).corner_radius(6.0).sense(egui::Sense::click()),
         ),
-        None => card.add_sized(CARD_THUMBNAIL, egui::Button::new("▶").corner_radius(6.0)),
+        None => {
+            let placeholder = card.add_sized(CARD_THUMBNAIL, egui::Button::new("").corner_radius(6.0));
+            icons::paint(card.painter(), Icon::Play, placeholder.rect.center(), 22.0, theme::text_muted());
+            placeholder
+        }
     };
     let thumbnail = thumbnail.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open · right-click to tag");
     let opened = thumbnail.clicked();

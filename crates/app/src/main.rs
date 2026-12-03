@@ -28,7 +28,8 @@ mod games;
 mod guide;
 #[cfg(windows)]
 mod hotkey;
-#[cfg(windows)]
+// Some are only for clips, which are Windows-only for now.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod icons;
 mod meter;
 #[cfg(windows)]
@@ -1124,7 +1125,7 @@ impl eframe::App for MixerApp {
                         ui.painter().circle_filled(dot.center(), 6.0, color);
                         ui.heading(&selected);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Close").clicked() {
+                            if icons::close_button(ui, "Close").on_hover_text("Close").clicked() {
                                 self.selected_bus = None;
                             }
                         });

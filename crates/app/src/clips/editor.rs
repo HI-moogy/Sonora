@@ -22,7 +22,7 @@ use capture_engine::{
 use eframe::egui;
 
 use super::{format_duration, format_size, play, show_in_folder, ClipEntry};
-use crate::icons::{big_icon_button, icon_button, Icon};
+use crate::icons::{big_icon_button, icon_button, labeled_button, Icon};
 use crate::{theme, FIXED_BUSES};
 
 const SAMPLE_RATE: u64 = 48_000;
@@ -530,7 +530,7 @@ impl ClipEditor {
         self.skip_cut_parts();
 
         ui.horizontal(|ui| {
-            if ui.button("← Clips").clicked() {
+            if labeled_button(ui, Icon::Return, "Clips").clicked() {
                 action = EditorAction::Close;
             }
             ui.heading(crate::clips::display_name(&self.name));

@@ -8,7 +8,7 @@ use std::path::Path;
 use common::{ClipTag, ClipTags, Rgb, TagError};
 use eframe::egui;
 
-use crate::theme;
+use crate::{icons, theme};
 
 /// What you're doing with the tags, from frame to frame.
 #[derive(Default)]
@@ -57,7 +57,7 @@ impl TagUi {
                     self.toggle_picking(Picking::Tag(tag.name.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("✕").frame(false)).on_hover_text("Delete this tag").clicked() {
+                    if icons::close_button(ui, "Delete this tag").on_hover_text("Delete this tag").clicked() {
                         changed |= self.delete(tags, &tag.name, counts);
                     }
                 });
